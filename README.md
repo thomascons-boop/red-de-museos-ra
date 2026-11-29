@@ -1,32 +1,47 @@
-# React + TypeScript + Vite
+# 🏛️ Red de Museos RA — WebAR Studio
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Estudio de Realidad Aumentada web (WebAR) de alto rendimiento para museos, exhibiciones interactivas y patrimonio cultural. Permite vincular y superponer múltiples contenidos multimedia y efectos mágicos tridimensionales sobre cualquier marcador visual físico (cuadros, fichas, tarjetas, pedestales o impresiones).
 
-Currently, two official plugins are available:
+---
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## ✨ Características Principales
 
-## React Compiler
+- **🎯 Reconocimiento 6-DOF de Marcador de Imagen (MindAR + A-Frame):**
+  - Compilador integrado en el navegador para transformar imágenes (`.jpg`, `.png`, `.webp`) a formato `.mind` al instante.
+  - Anclaje estable y fluido sin necesidad de instalar apps nativas.
+- **🎬 Soporte Multi-Archivo Simultáneo:**
+  - **GIFs Animados:** Decodificación nativa con transparencia alfa y **regulador de velocidad de reproducción (0.2x a 3.0x)**.
+  - **Videos:** Soporte para fondos transparentes mediante **Chroma Key** (pantalla verde o cualquier color personalizable).
+  - **Modelos 3D (`.glb`, `.gltf`):** Centrado y normalización de escalas con iluminación PBR.
+  - **Imágenes (`.png`, `.jpg`, `.webp`):** Soporte de capas superpuestas.
+- **⚡ Sistema de Animaciones Mágicas:**
+  - ⚡ Rayos de Plasma y Arcos Tesla.
+  - ⚛️ Átomos Cuánticos y Partículas en Colisión.
+  - 🌀 Vórtice Sagrado y Runas Mágicas.
+  - 🌟 Chispas y Polvo de Estrellas.
+  - Controles 3D independientes: Posición X/Y/Z, escala, color neón, brillo y velocidad.
+- **👁️ Visor 3D Interactivo en Tiempo Real:**
+  - Previsualización 60 FPS con Three.js y OrbitControls para ajustar posiciones con respuesta inmediata y sin lag.
+- **📲 Generación de Experiencias y Código QR:**
+  - Almacenamiento en la nube (Supabase) con serialización de capas y parámetros para acceso instantáneo desde celulares.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+---
 
-## Expanding the Oxlint configuration
+## 🚀 Instalación y Desarrollo Local
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
+```bash
+# Instalar dependencias
+npm install
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+# Iniciar servidor de desarrollo
+npm run dev
+
+# Compilar para producción
+npm run build
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+---
+
+## 📄 Licencia
+
+MIT License.

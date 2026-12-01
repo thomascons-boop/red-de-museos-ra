@@ -186,8 +186,9 @@ function createGifTexture(
 
       if (numFrames <= 0) throw new Error("GIF sin fotogramas");
 
-      // Limitar textura WebGL a 512px max para ahorrar 75% GPU/RAM en celulares y reproducir múltiples GIFs a la vez
-      const MAX_TEX = 512;
+      // Mantener resolución nativa HD hasta 1024px (0 pérdida de nitidez en tipografías finas)
+      // con decodificación streaming de 1 solo buffer reutilizable (~4MB RAM).
+      const MAX_TEX = 1024;
       const scaleDown = Math.min(1, MAX_TEX / Math.max(width, height));
       const outW = Math.max(1, Math.round(width * scaleDown));
       const outH = Math.max(1, Math.round(height * scaleDown));
@@ -201,9 +202,10 @@ function createGifTexture(
 
       const texture = new THREE_LIB.CanvasTexture(canvas);
       texture.colorSpace = THREE_LIB.SRGBColorSpace;
-      texture.minFilter = THREE_LIB.LinearFilter;
+      texture.minFilter = THREE_LIB.LinearMipmapLinearFilter;
       texture.magFilter = THREE_LIB.LinearFilter;
-      texture.generateMipmaps = false;
+      texture.generateMipmaps = true;
+      texture.anisotropy = 4;
       activeTexture = texture;
 
       const needsScale = outW !== width || outH !== height;
@@ -1064,6 +1066,8 @@ export default function App() {
   // ESTADOS GENERALES
   const [qr, setQr] = useState("");
   const [savedExperienceId, setSavedExperienceId] = useState<string | null>(null);
+  const [savedItemsCount, setSavedItemsCount] = useState<number>(0);
+  const [legacyQrWarning, setLegacyQrWarning] = useState<boolean>(false);
   const [qrSource, setQrSource] = useState<"current" | "ghpages">("current");
   const [copiedLink, setCopiedLink] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -1244,6 +1248,9 @@ export default function App() {
         }
 
         // 2. Fallback a la fila de la base de datos si no existía el json
+        if (!params.get("items")) {
+          setLegacyQrWarning(true);
+        }
         try {
           const { data, error } = await supabase
             .from("experiences")
@@ -2094,7 +2101,8 @@ export default function App() {
         })
       );
 
-      const primaryItem = uploadedItems[0] || {};
+      const validItems = uploadedItems.filter((it) => Boolean(it.url));
+      const primaryItem = validItems[0] || uploadedItems[0] || ({} as any);
       const { data, error } = await supabase
         .from("experiences")
         .insert({
@@ -2122,7 +2130,7 @@ export default function App() {
         name,
         markerUrl: finalMarkerUrl,
         targetUrl: finalTargetUrl,
-        items: uploadedItems,
+        items: validItems.length > 0 ? validItems : uploadedItems,
         effects: {
           activeEffects,
           effectColor,
@@ -2152,6 +2160,7 @@ export default function App() {
       // URL ULTRA CORTA (< 70 caracteres) para escaneo instantáneo
       const shortUrl = `${window.location.origin}${window.location.pathname}?ar=true&id=${data.id}`;
       setSavedExperienceId(data.id);
+      setSavedItemsCount(validItems.length);
       setQr(shortUrl);
     } catch (err: any) {
       console.error(err);
@@ -2228,8 +2237,14 @@ export default function App() {
             )}
 
             {!loading && targetUrl && (
-              <div style={{ marginBottom: 18, fontSize: 12, color: "#94a3b8", background: "rgba(99,102,241,0.15)", border: "1px solid rgba(99,102,241,0.3)", padding: "6px 14px", borderRadius: 20 }}>
+              <div style={{ marginBottom: 14, fontSize: 12, color: "#cbd5e1", background: "rgba(99,102,241,0.15)", border: "1px solid rgba(99,102,241,0.3)", padding: "6px 14px", borderRadius: 20 }}>
                 {arItems.filter((i) => Boolean(i.url)).length} elemento(s) • {activeEffects.length} efecto(s) cargados
+              </div>
+            )}
+
+            {!loading && legacyQrWarning && (
+              <div style={{ marginBottom: 16, maxWidth: 340, fontSize: 12, color: "#fde68a", background: "rgba(245,158,11,0.15)", border: "1px solid rgba(245,158,11,0.4)", padding: "8px 12px", borderRadius: 12, lineHeight: 1.4 }}>
+                ⚠️ Este QR es de una versión anterior (solo incluye 1 capa). Guardá de nuevo la experiencia en el editor para generar un QR nuevo con todos tus GIFs y posiciones.
               </div>
             )}
 
@@ -3266,7 +3281,7 @@ export default function App() {
 
                     <p
                       style={{
-                        margin: "0 0 12px",
+                        margin: "0 0 10px",
                         fontSize: 13,
                         color: "#cbd5e1",
                         lineHeight: 1.5,
@@ -3274,6 +3289,24 @@ export default function App() {
                     >
                       Escaneá este código QR con la cámara de tu celular para abrir la experiencia en realidad aumentada al instante con videos, GIFs y efectos.
                     </p>
+
+                    {savedExperienceId && (
+                      <div
+                        style={{
+                          marginBottom: 10,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: "#34d399",
+                          background: "rgba(16,185,129,0.12)",
+                          border: "1px solid rgba(16,185,129,0.35)",
+                          padding: "5px 10px",
+                          borderRadius: 8,
+                          width: "fit-content",
+                        }}
+                      >
+                        ✅ Guardado en la nube: {savedItemsCount} capa(s) + {activeEffects.length} efecto(s)
+                      </div>
+                    )}
 
                     {/* Selector de dominio para el QR */}
                     {savedExperienceId && (

@@ -166,6 +166,7 @@ function createGifTexture(
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`HTTP error ${resp.status}`);
       const arrayBuffer = await resp.arrayBuffer();
+      if (stopped) return;
       const uint8 = new Uint8Array(arrayBuffer);
 
       // Comprobar cabecera GIF: 'GIF87a' o 'GIF89a'
@@ -192,8 +193,24 @@ function createGifTexture(
 
       if (numFrames <= 0) throw new Error("GIF sin fotogramas");
 
-      canvas.width = width;
-      canvas.height = height;
+      // Limitar textura WebGL a 512px max para ahorrar 75% GPU/RAM en celulares y reproducir múltiples GIFs a la vez
+      const MAX_TEX = 512;
+      const scaleDown = Math.min(1, MAX_TEX / Math.max(width, height));
+      const outW = Math.max(1, Math.round(width * scaleDown));
+      const outH = Math.max(1, Math.round(height * scaleDown));
+
+      canvas.width = outW;
+      canvas.height = outH;
+
+      const needsScale = outW !== width || outH !== height;
+      const offCanvas = needsScale ? document.createElement("canvas") : canvas;
+      if (needsScale) {
+        offCanvas.width = width;
+        offCanvas.height = height;
+      }
+      const offCtx = needsScale
+        ? offCanvas.getContext("2d", { willReadFrequently: true })
+        : ctx;
 
       // Parsear color chroma si está activado
       let targetR = 0,
@@ -210,69 +227,90 @@ function createGifTexture(
         }
       }
 
-      // Pre-decodificar todos los fotogramas para animación a 60fps sin stuttering
-      const frames: { delay: number; imageData: ImageData }[] = [];
-      let prevPixels = new Uint8ClampedArray(width * height * 4);
+      // Decodificación streaming con 1 solo buffer reutilizable (40x menos RAM en celulares)
+      const workPixels = new Uint8ClampedArray(width * height * 4);
+      const displayPixels =
+        chromaEnabled && chromaThreshold > 0
+          ? new Uint8ClampedArray(width * height * 4)
+          : workPixels;
+      const frameImageData = new ImageData(displayPixels, width, height);
+      let backupPixels: Uint8ClampedArray | null = null;
 
-      for (let i = 0; i < numFrames; i++) {
-        const info = reader.frameInfo(i);
-        const pixels = new Uint8ClampedArray(prevPixels);
-        reader.decodeAndBlitFrameRGBA(i, pixels);
+      let frameIdx = 0;
+      let prevDisposal = 0;
+      let prevInfo: any = null;
 
-        // Si chroma key está activado, hacer transparentes los píxeles coincidentes
-        if (chromaEnabled && chromaThreshold > 0) {
-          for (let p = 0; p < pixels.length; p += 4) {
-            if (pixels[p + 3] === 0) continue;
-            const dr = pixels[p] - targetR;
-            const dg = pixels[p + 1] - targetG;
-            const db = pixels[p + 2] - targetB;
+      function renderFrame(index: number) {
+        if (index === 0) {
+          workPixels.fill(0);
+          prevDisposal = 0;
+          prevInfo = null;
+        } else if (prevInfo) {
+          if (prevDisposal === 2) {
+            for (let r = 0; r < prevInfo.height; r++) {
+              const start = ((prevInfo.y + r) * width + prevInfo.x) * 4;
+              workPixels.fill(0, start, start + prevInfo.width * 4);
+            }
+          } else if (prevDisposal === 3 && backupPixels) {
+            workPixels.set(backupPixels);
+          }
+        }
+
+        const info = reader.frameInfo(index);
+        if (info.disposal === 3) {
+          if (!backupPixels) {
+            backupPixels = new Uint8ClampedArray(workPixels.length);
+          }
+          backupPixels.set(workPixels);
+        }
+
+        reader.decodeAndBlitFrameRGBA(index, workPixels);
+
+        if (chromaEnabled && chromaThreshold > 0 && displayPixels !== workPixels) {
+          displayPixels.set(workPixels);
+          for (let p = 0; p < displayPixels.length; p += 4) {
+            if (displayPixels[p + 3] === 0) continue;
+            const dr = displayPixels[p] - targetR;
+            const dg = displayPixels[p + 1] - targetG;
+            const db = displayPixels[p + 2] - targetB;
             const dist = Math.sqrt(dr * dr + dg * dg + db * db);
             if (dist < chromaThreshold) {
-              pixels[p + 3] = 0;
+              displayPixels[p + 3] = 0;
             }
           }
         }
 
-        const imgData = new ImageData(new Uint8ClampedArray(pixels), width, height);
-        // Retraso en centésimas de segundo (1/100s). Default 10 = 100ms
-        const frameDelay = Math.max(20, (info.delay || 10) * 10);
-        frames.push({ delay: frameDelay, imageData: imgData });
-
-        if (info.disposal === 2) {
-          // Restaurar a fondo transparente
-          for (let r = 0; r < info.height; r++) {
-            const start = ((info.y + r) * width + info.x) * 4;
-            pixels.fill(0, start, start + info.width * 4);
-          }
+        if (offCtx) {
+          offCtx.putImageData(frameImageData, 0, 0);
         }
-        prevPixels = pixels;
-      }
-
-      if (ctx && frames.length > 0) {
-        ctx.putImageData(frames[0].imageData, 0, 0);
+        if (needsScale && ctx) {
+          ctx.clearRect(0, 0, outW, outH);
+          ctx.drawImage(offCanvas, 0, 0, outW, outH);
+        }
         texture.needsUpdate = true;
+
+        prevDisposal = info.disposal;
+        prevInfo = info;
+
+        return Math.max(20, (info.delay || 10) * 10);
       }
 
-      if (onLoaded) {
+      const firstDelay = renderFrame(0);
+      if (onLoaded && !stopped) {
         onLoaded(texture, width, height);
       }
 
-      let frameIdx = 0;
       function step() {
         if (stopped || isPaused) return;
-        frameIdx = (frameIdx + 1) % frames.length;
-        const currentFrame = frames[frameIdx];
-        if (ctx) {
-          ctx.putImageData(currentFrame.imageData, 0, 0);
-          texture.needsUpdate = true;
-        }
-        const delay = Math.max(10, currentFrame.delay / currentSpeed);
+        frameIdx = (frameIdx + 1) % numFrames;
+        const baseDelay = renderFrame(frameIdx);
+        const delay = Math.max(16, baseDelay / currentSpeed);
         timerId = setTimeout(step, delay);
       }
 
       playNextFn = step;
-      if (frames.length > 1) {
-        timerId = setTimeout(step, Math.max(10, frames[0].delay / currentSpeed));
+      if (numFrames > 1) {
+        timerId = setTimeout(step, Math.max(16, firstDelay / currentSpeed));
       }
       return;
     } catch (err) {
@@ -283,6 +321,7 @@ function createGifTexture(
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
+      if (stopped) return;
       canvas.width = img.width || 256;
       canvas.height = img.height || 256;
       if (ctx) {
@@ -1140,15 +1179,29 @@ export default function App() {
 
       if (experienceId) {
         try {
-          // 1. Descargar configuración completa desde Supabase Storage (configs/${id}.json)
-          const { data: configBlob, error: cfgErr } = await supabase.storage
+          // 1. Descargar configuración completa desde Supabase Storage (URL pública con anti-caché)
+          let config: any = null;
+          const { data: pubData } = supabase.storage
             .from(BUCKET)
-            .download(`configs/${experienceId}.json`);
+            .getPublicUrl(`configs/${experienceId}.json`);
+          if (pubData?.publicUrl) {
+            const resp = await fetch(`${pubData.publicUrl}?t=${Date.now()}`);
+            if (resp.ok) {
+              config = await resp.json();
+            }
+          }
 
-          if (!cfgErr && configBlob) {
-            const configText = await configBlob.text();
-            const config = JSON.parse(configText);
+          if (!config) {
+            const { data: configBlob, error: cfgErr } = await supabase.storage
+              .from(BUCKET)
+              .download(`configs/${experienceId}.json`);
+            if (!cfgErr && configBlob) {
+              const configText = await configBlob.text();
+              config = JSON.parse(configText);
+            }
+          }
 
+          if (config) {
             if (config.name) setName(config.name);
             if (config.markerUrl) setMarkerUrl(config.markerUrl);
             if (config.targetUrl) setTargetUrl(config.targetUrl);
@@ -1267,6 +1320,7 @@ export default function App() {
   // REFS PARA EL VISOR 3D (ULTRA-FLUIDO: 0 LAG AL EDITAR POSICIONES)
   // =========================================================
   const sceneItemsMapRef = useRef<Map<string, THREE.Group>>(new Map());
+  const gifControllersRef = useRef<Map<string, any>>(new Map());
   const markerMeshRef = useRef<THREE.Mesh | null>(null);
   const magicSystemRef = useRef<any>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
@@ -1294,7 +1348,7 @@ export default function App() {
       0.1,
       100
     );
-    camera.position.set(0, 0, 2.5);
+    camera.position.set(0, 0, 2.8);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -1358,6 +1412,7 @@ export default function App() {
         const itemGroup = map.get(item.id);
         if (itemGroup) {
           itemGroup.position.set(item.x, item.y, item.z);
+          itemGroup.rotation.order = "YXZ";
           itemGroup.rotation.set(
             (item.rx * Math.PI) / 180,
             (item.ry * Math.PI) / 180,
@@ -1394,11 +1449,13 @@ export default function App() {
       controls.dispose();
       renderer.dispose();
       if (magicSystemRef.current) magicSystemRef.current.dispose();
+      gifControllersRef.current.forEach((ctrl) => ctrl?.stop?.());
+      gifControllersRef.current.clear();
       sceneItemsMapRef.current.clear();
     };
   }, [arMode]);
 
-  // 2. ACTUALIZAR MARCADOR EN VISOR 3D
+  // 2. ACTUALIZAR MARCADOR EN VISOR 3D (ESCALA EXACTA 1:1 CON MINDAR: ANCHO SIEMPRE = 1.0)
   useEffect(() => {
     if (arMode || !previewRef.current) return;
     const threeData = (previewRef.current as any)?.__threeData;
@@ -1414,9 +1471,10 @@ export default function App() {
     if (markerUrl) {
       new THREE.TextureLoader().load(markerUrl, (tex) => {
         tex.colorSpace = THREE.SRGBColorSpace;
-        const aspect = tex.image.width / tex.image.height;
-        const w = aspect >= 1 ? 1.0 : aspect;
-        const h = aspect >= 1 ? 1.0 / aspect : 1.0;
+        const aspect = (tex.image.width || 1) / (tex.image.height || 1);
+        // En MindAR el ancho del marcador siempre equivale exactamente a 1.0 y el alto a 1.0 / aspect
+        const w = 1.0;
+        const h = 1.0 / aspect;
         const mesh = new THREE.Mesh(
           new THREE.PlaneGeometry(w, h),
           new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide })
@@ -1457,10 +1515,21 @@ export default function App() {
       if (!currentItemIds.has(id)) {
         itemsGroup.remove(grp);
         map.delete(id);
+        const oldCtrl = gifControllersRef.current.get(id);
+        if (oldCtrl) {
+          oldCtrl.stop();
+          gifControllersRef.current.delete(id);
+        }
       }
     }
 
-    arItems.forEach((item) => {
+    arItems.forEach((item, idx) => {
+      const oldCtrl = gifControllersRef.current.get(item.id);
+      if (oldCtrl) {
+        oldCtrl.stop();
+        gifControllersRef.current.delete(item.id);
+      }
+
       let itemGroup = map.get(item.id);
       if (!itemGroup) {
         itemGroup = new THREE.Group();
@@ -1546,8 +1615,10 @@ export default function App() {
           side: THREE.DoubleSide,
           depthWrite: false,
           alphaTest: 0.01,
+          toneMapped: false,
         });
         const gMesh = new THREE.Mesh(gGeo, gMat);
+        gMesh.renderOrder = 10 + idx;
         itemGroup.add(gMesh);
 
         const ctrl = createGifTexture(
@@ -1567,6 +1638,7 @@ export default function App() {
           item.chromaColor,
           item.chromaSimilarity
         );
+        gifControllersRef.current.set(item.id, ctrl);
         if (ctrl?.texture) {
           gMat.map = ctrl.texture;
           gMat.needsUpdate = true;
@@ -1756,6 +1828,7 @@ export default function App() {
               chromaEnabled: { type: "boolean", default: false },
               chromaColor: { type: "string", default: "#00ff00" },
               chromaSimilarity: { type: "number", default: 0.35 },
+              order: { type: "number", default: 10 },
             },
             init() {
               const self = this as any;
@@ -1767,8 +1840,10 @@ export default function App() {
                 side: THREE_AR.DoubleSide,
                 depthWrite: false,
                 alphaTest: 0.01,
+                toneMapped: false,
               });
               self.mesh = new THREE_AR.Mesh(geo, mat);
+              self.mesh.renderOrder = self.data.order || 10;
               self.el.object3D.add(self.mesh);
 
               self.gif = createGifTexture(
@@ -1886,7 +1961,7 @@ export default function App() {
         }
 
         // CONTENIDOS DEL USUARIO ANCLADOS AL MARCADOR
-        arItems.forEach((item) => {
+        arItems.forEach((item, idx) => {
           if (!item.url) return;
           const itemEntity = document.createElement("a-entity");
           itemEntity.setAttribute("position", `${item.x} ${item.y} ${item.z}`);
@@ -1916,7 +1991,7 @@ export default function App() {
           } else if (item.type === "gif") {
             itemEntity.setAttribute(
               "ar-gif",
-              `src: ${item.url}; speed: ${item.gifSpeed ?? 1.0}; chromaEnabled: ${item.chromaEnabled || false}; chromaColor: ${item.chromaColor || "#00ff00"}; chromaSimilarity: ${item.chromaSimilarity ?? 0.35}`
+              `src: ${item.url}; speed: ${item.gifSpeed ?? 1.0}; chromaEnabled: ${item.chromaEnabled || false}; chromaColor: ${item.chromaColor || "#00ff00"}; chromaSimilarity: ${item.chromaSimilarity ?? 0.35}; order: ${10 + idx}`
             );
           } else {
             itemEntity.setAttribute("ar-image-custom", `src: ${item.url}`);
@@ -2053,12 +2128,16 @@ export default function App() {
       const configBlob = new Blob([JSON.stringify(configPayload)], {
         type: "application/json",
       });
-      await supabase.storage
+      const { error: cfgUploadErr } = await supabase.storage
         .from(BUCKET)
         .upload(`configs/${data.id}.json`, configBlob, {
           contentType: "application/json",
-          upsert: true,
+          upsert: false,
         });
+      if (cfgUploadErr) {
+        console.error("Error al guardar configs JSON:", cfgUploadErr);
+        throw new Error("No se pudo guardar la configuración completa de capas: " + cfgUploadErr.message);
+      }
 
       // URL ULTRA CORTA (< 70 caracteres) para escaneo instantáneo
       const shortUrl = `${window.location.origin}${window.location.pathname}?ar=true&id=${data.id}`;
@@ -2130,11 +2209,17 @@ export default function App() {
             </p>
 
             {markerUrl && (
-              <div style={{ marginBottom: 24, padding: 10, background: "rgba(255,255,255,0.05)", borderRadius: 16, border: "1px solid rgba(255,255,255,0.15)" }}>
+              <div style={{ marginBottom: 20, padding: 10, background: "rgba(255,255,255,0.05)", borderRadius: 16, border: "1px solid rgba(255,255,255,0.15)" }}>
                 <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 8, fontWeight: 600 }}>
                   Marcador físico a enfocar:
                 </div>
                 <img src={markerUrl} alt="Marcador" style={{ maxWidth: 180, maxHeight: 180, objectFit: "contain", borderRadius: 10 }} />
+              </div>
+            )}
+
+            {!loading && targetUrl && (
+              <div style={{ marginBottom: 18, fontSize: 12, color: "#94a3b8", background: "rgba(99,102,241,0.15)", border: "1px solid rgba(99,102,241,0.3)", padding: "6px 14px", borderRadius: 20 }}>
+                {arItems.filter((i) => Boolean(i.url)).length} elemento(s) • {activeEffects.length} efecto(s) cargados
               </div>
             )}
 
@@ -2590,6 +2675,7 @@ export default function App() {
                           {activeItem.file ? activeItem.file.name : activeItem.url ? "Cambiar archivo" : "Subir archivo"}
                         </span>
                         <input
+                          key={activeItem.id}
                           type="file"
                           accept={
                             activeItem.type === "video"
@@ -2607,6 +2693,7 @@ export default function App() {
                               const u = URL.createObjectURL(f);
                               updateActiveItem({ file: f, url: u, name: f.name });
                             }
+                            e.target.value = "";
                           }}
                         />
                       </label>

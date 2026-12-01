@@ -147,19 +147,12 @@ function createGifTexture(
   chromaColor: string = "#00ff00",
   chromaSimilarity: number = 0.35
 ) {
-  const canvas = document.createElement("canvas");
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const texture = new THREE_LIB.CanvasTexture(canvas);
-  texture.colorSpace = THREE_LIB.SRGBColorSpace;
-  texture.transparent = true;
-
   let stopped = false;
   let isPaused = false;
   let timerId: any = null;
   let playNextFn: (() => void) | null = null;
   let currentSpeed = Math.max(0.1, Math.min(initialSpeed || 1.0, 5.0));
+  let activeTexture: any = null;
 
   async function loadAndDecode() {
     try {
@@ -199,8 +192,19 @@ function createGifTexture(
       const outW = Math.max(1, Math.round(width * scaleDown));
       const outH = Math.max(1, Math.round(height * scaleDown));
 
+      // IMPORTANTE: Crear el canvas YA con el tamaño definitivo ANTES de crear el CanvasTexture.
+      // Así WebGL2 (texStorage2D) asigna la textura inmutable en la resolución exacta sin errores INVALID_VALUE.
+      const canvas = document.createElement("canvas");
       canvas.width = outW;
       canvas.height = outH;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+      const texture = new THREE_LIB.CanvasTexture(canvas);
+      texture.colorSpace = THREE_LIB.SRGBColorSpace;
+      texture.minFilter = THREE_LIB.LinearFilter;
+      texture.magFilter = THREE_LIB.LinearFilter;
+      texture.generateMipmaps = false;
+      activeTexture = texture;
 
       const needsScale = outW !== width || outH !== height;
       const offCanvas = needsScale ? document.createElement("canvas") : canvas;
@@ -322,14 +326,22 @@ function createGifTexture(
     img.crossOrigin = "anonymous";
     img.onload = () => {
       if (stopped) return;
-      canvas.width = img.width || 256;
-      canvas.height = img.height || 256;
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0);
-        texture.needsUpdate = true;
+      const fallbackCanvas = document.createElement("canvas");
+      fallbackCanvas.width = img.width || 256;
+      fallbackCanvas.height = img.height || 256;
+      const fallbackCtx = fallbackCanvas.getContext("2d");
+      if (fallbackCtx) {
+        fallbackCtx.clearRect(0, 0, fallbackCanvas.width, fallbackCanvas.height);
+        fallbackCtx.drawImage(img, 0, 0);
       }
-      if (onLoaded) onLoaded(texture, canvas.width, canvas.height);
+      const fallbackTex = new THREE_LIB.CanvasTexture(fallbackCanvas);
+      fallbackTex.colorSpace = THREE_LIB.SRGBColorSpace;
+      fallbackTex.minFilter = THREE_LIB.LinearFilter;
+      fallbackTex.magFilter = THREE_LIB.LinearFilter;
+      fallbackTex.generateMipmaps = false;
+      fallbackTex.needsUpdate = true;
+      activeTexture = fallbackTex;
+      if (onLoaded) onLoaded(fallbackTex, fallbackCanvas.width, fallbackCanvas.height);
     };
     img.src = url;
   }
@@ -337,8 +349,9 @@ function createGifTexture(
   loadAndDecode();
 
   return {
-    texture,
-    canvas,
+    get texture() {
+      return activeTexture;
+    },
     setSpeed: (newSpeed: number) => {
       currentSpeed = Math.max(0.1, Math.min(newSpeed || 1.0, 5.0));
     },
@@ -356,6 +369,10 @@ function createGifTexture(
       stopped = true;
       isPaused = true;
       if (timerId) clearTimeout(timerId);
+      if (activeTexture) {
+        activeTexture.dispose();
+        activeTexture = null;
+      }
     },
   };
 }
@@ -1614,10 +1631,10 @@ export default function App() {
           transparent: true,
           side: THREE.DoubleSide,
           depthWrite: false,
-          alphaTest: 0.01,
           toneMapped: false,
         });
         const gMesh = new THREE.Mesh(gGeo, gMat);
+        gMesh.visible = false;
         gMesh.renderOrder = 10 + idx;
         itemGroup.add(gMesh);
 
@@ -1632,6 +1649,7 @@ export default function App() {
             gMesh.geometry = new THREE.PlaneGeometry(gw, gh);
             gMat.map = tex;
             gMat.needsUpdate = true;
+            gMesh.visible = true;
           },
           item.gifSpeed ?? 1.0,
           item.chromaEnabled,
@@ -1639,10 +1657,6 @@ export default function App() {
           item.chromaSimilarity
         );
         gifControllersRef.current.set(item.id, ctrl);
-        if (ctrl?.texture) {
-          gMat.map = ctrl.texture;
-          gMat.needsUpdate = true;
-        }
       } else {
         new THREE.TextureLoader().load(item.url, (tex) => {
           tex.colorSpace = THREE.SRGBColorSpace;
@@ -1839,10 +1853,10 @@ export default function App() {
                 transparent: true,
                 side: THREE_AR.DoubleSide,
                 depthWrite: false,
-                alphaTest: 0.01,
                 toneMapped: false,
               });
               self.mesh = new THREE_AR.Mesh(geo, mat);
+              self.mesh.visible = false;
               self.mesh.renderOrder = self.data.order || 10;
               self.el.object3D.add(self.mesh);
 
@@ -1857,17 +1871,13 @@ export default function App() {
                   self.mesh.geometry = new THREE_AR.PlaneGeometry(width, height);
                   self.mesh.material.map = tex;
                   self.mesh.material.needsUpdate = true;
+                  self.mesh.visible = true;
                 },
                 self.data.speed || 1.0,
                 self.data.chromaEnabled,
                 self.data.chromaColor,
                 self.data.chromaSimilarity
               );
-
-              if (self.gif?.texture) {
-                self.mesh.material.map = self.gif.texture;
-                self.mesh.material.needsUpdate = true;
-              }
             },
             update(oldData: any) {
               const self = this as any;

@@ -3,6 +3,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { QRCodeSVG } from "qrcode.react";
+import * as omggif from "omggif";
 import {
   Sparkles,
   Camera,
@@ -135,13 +136,16 @@ function getSparkTexture(THREE_INSTANCE: any) {
 }
 
 // =========================================================
-// REPRODUCTOR DE GIF CON TRANSPARENCIA REAL
+// REPRODUCTOR DE GIF CON DECODIFICADOR OMGGIF Y TRANSPARENCIA REAL
 // =========================================================
 function createGifTexture(
   THREE_LIB: any,
   url: string,
   onLoaded?: (texture: any, width: number, height: number) => void,
-  initialSpeed: number = 1.0
+  initialSpeed: number = 1.0,
+  chromaEnabled: boolean = false,
+  chromaColor: string = "#00ff00",
+  chromaSimilarity: number = 0.35
 ) {
   const canvas = document.createElement("canvas");
   canvas.width = 256;
@@ -157,61 +161,125 @@ function createGifTexture(
   let playNextFn: (() => void) | null = null;
   let currentSpeed = Math.max(0.1, Math.min(initialSpeed || 1.0, 5.0));
 
-  async function startDecode() {
+  async function loadAndDecode() {
     try {
-      if ("ImageDecoder" in window) {
-        const resp = await fetch(url);
-        const data = resp.body;
-        if (!data) throw new Error("No response body");
-        const decoder = new (window as any).ImageDecoder({
-          data,
-          type: "image/gif",
-        });
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP error ${resp.status}`);
+      const arrayBuffer = await resp.arrayBuffer();
+      const uint8 = new Uint8Array(arrayBuffer);
 
-        await decoder.tracks.ready;
-        const track = decoder.tracks.selectedTrack;
-        const frameCount = track.frameCount || 1;
+      // Comprobar cabecera GIF: 'GIF87a' o 'GIF89a'
+      const isGif =
+        uint8.length >= 6 &&
+        uint8[0] === 0x47 &&
+        uint8[1] === 0x49 &&
+        uint8[2] === 0x46;
 
-        const first = await decoder.decode({ frameIndex: 0 });
-        const w = first.image.displayWidth || first.image.codedWidth || 256;
-        const h = first.image.displayHeight || first.image.codedHeight || 256;
-        canvas.width = w;
-        canvas.height = h;
+      if (!isGif) {
+        throw new Error("No tiene encabezado GIF válido");
+      }
 
+      const GifReaderClass =
+        (omggif as any).GifReader || (omggif as any).default?.GifReader;
+      if (!GifReaderClass) {
+        throw new Error("GifReader no disponible");
+      }
+
+      const reader = new GifReaderClass(uint8);
+      const width = reader.width;
+      const height = reader.height;
+      const numFrames = reader.numFrames();
+
+      if (numFrames <= 0) throw new Error("GIF sin fotogramas");
+
+      canvas.width = width;
+      canvas.height = height;
+
+      // Parsear color chroma si está activado
+      let targetR = 0,
+        targetG = 255,
+        targetB = 0;
+      let chromaThreshold = 0;
+      if (chromaEnabled && chromaColor && chromaColor.startsWith("#")) {
+        const hex = chromaColor.replace("#", "");
+        if (hex.length === 6) {
+          targetR = parseInt(hex.substring(0, 2), 16);
+          targetG = parseInt(hex.substring(2, 4), 16);
+          targetB = parseInt(hex.substring(4, 6), 16);
+          chromaThreshold = Math.max(0.05, chromaSimilarity || 0.35) * 441.67;
+        }
+      }
+
+      // Pre-decodificar todos los fotogramas para animación a 60fps sin stuttering
+      const frames: { delay: number; imageData: ImageData }[] = [];
+      let prevPixels = new Uint8ClampedArray(width * height * 4);
+
+      for (let i = 0; i < numFrames; i++) {
+        const info = reader.frameInfo(i);
+        const pixels = new Uint8ClampedArray(prevPixels);
+        reader.decodeAndBlitFrameRGBA(i, pixels);
+
+        // Si chroma key está activado, hacer transparentes los píxeles coincidentes
+        if (chromaEnabled && chromaThreshold > 0) {
+          for (let p = 0; p < pixels.length; p += 4) {
+            if (pixels[p + 3] === 0) continue;
+            const dr = pixels[p] - targetR;
+            const dg = pixels[p + 1] - targetG;
+            const db = pixels[p + 2] - targetB;
+            const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+            if (dist < chromaThreshold) {
+              pixels[p + 3] = 0;
+            }
+          }
+        }
+
+        const imgData = new ImageData(new Uint8ClampedArray(pixels), width, height);
+        // Retraso en centésimas de segundo (1/100s). Default 10 = 100ms
+        const frameDelay = Math.max(20, (info.delay || 10) * 10);
+        frames.push({ delay: frameDelay, imageData: imgData });
+
+        if (info.disposal === 2) {
+          // Restaurar a fondo transparente
+          for (let r = 0; r < info.height; r++) {
+            const start = ((info.y + r) * width + info.x) * 4;
+            pixels.fill(0, start, start + info.width * 4);
+          }
+        }
+        prevPixels = pixels;
+      }
+
+      if (ctx && frames.length > 0) {
+        ctx.putImageData(frames[0].imageData, 0, 0);
+        texture.needsUpdate = true;
+      }
+
+      if (onLoaded) {
+        onLoaded(texture, width, height);
+      }
+
+      let frameIdx = 0;
+      function step() {
+        if (stopped || isPaused) return;
+        frameIdx = (frameIdx + 1) % frames.length;
+        const currentFrame = frames[frameIdx];
         if (ctx) {
-          ctx.clearRect(0, 0, w, h);
-          ctx.drawImage(first.image, 0, 0);
+          ctx.putImageData(currentFrame.imageData, 0, 0);
           texture.needsUpdate = true;
         }
-        first.image.close();
-
-        if (onLoaded) onLoaded(texture, w, h);
-
-        let frameIndex = 0;
-        async function playNext() {
-          if (stopped || isPaused || decoder.closed) return;
-          try {
-            const { image } = await decoder.decode({ frameIndex });
-            if (ctx) {
-              ctx.clearRect(0, 0, w, h);
-              ctx.drawImage(image, 0, 0);
-              texture.needsUpdate = true;
-            }
-            const baseDur = image.duration ? image.duration / 1000 : 100;
-            const dur = baseDur / currentSpeed;
-            image.close();
-            frameIndex = (frameIndex + 1) % frameCount;
-            timerId = setTimeout(playNext, Math.max(10, dur));
-          } catch (e) {}
-        }
-        playNextFn = playNext;
-        playNext();
-        return;
+        const delay = Math.max(10, currentFrame.delay / currentSpeed);
+        timerId = setTimeout(step, delay);
       }
-    } catch (e) {
-      console.warn("Fallback de GIF:", e);
+
+      playNextFn = step;
+      if (frames.length > 1) {
+        timerId = setTimeout(step, Math.max(10, frames[0].delay / currentSpeed));
+      }
+      return;
+    } catch (err) {
+      console.warn("Fallo decodificación con omggif, usando fallback Image:", err);
     }
 
+    // Fallback estándar en caso de error
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
@@ -227,7 +295,7 @@ function createGifTexture(
     img.src = url;
   }
 
-  startDecode();
+  loadAndDecode();
 
   return {
     texture,
@@ -939,6 +1007,8 @@ export default function App() {
 
   // ESTADOS GENERALES
   const [qr, setQr] = useState("");
+  const [savedExperienceId, setSavedExperienceId] = useState<string | null>(null);
+  const [qrSource, setQrSource] = useState<"current" | "ghpages">("current");
   const [copiedLink, setCopiedLink] = useState(false);
   const [loading, setLoading] = useState(false);
   const [arStarted, setArStarted] = useState(false);
@@ -1068,6 +1138,83 @@ export default function App() {
     const loadExperience = async () => {
       setLoading(true);
 
+      if (experienceId) {
+        try {
+          // 1. Descargar configuración completa desde Supabase Storage (configs/${id}.json)
+          const { data: configBlob, error: cfgErr } = await supabase.storage
+            .from(BUCKET)
+            .download(`configs/${experienceId}.json`);
+
+          if (!cfgErr && configBlob) {
+            const configText = await configBlob.text();
+            const config = JSON.parse(configText);
+
+            if (config.name) setName(config.name);
+            if (config.markerUrl) setMarkerUrl(config.markerUrl);
+            if (config.targetUrl) setTargetUrl(config.targetUrl);
+            if (Array.isArray(config.items) && config.items.length > 0) {
+              setArItems(config.items);
+            }
+            if (config.effects) {
+              const fx = config.effects;
+              if (Array.isArray(fx.activeEffects)) setActiveEffects(fx.activeEffects);
+              if (fx.effectColor) setEffectColor(fx.effectColor);
+              if (typeof fx.effectIntensity === "number") setEffectIntensity(fx.effectIntensity);
+              if (typeof fx.effectSpeed === "number") setEffectSpeed(fx.effectSpeed);
+              if (typeof fx.fxPosX === "number") setFxPosX(fx.fxPosX);
+              if (typeof fx.fxPosY === "number") setFxPosY(fx.fxPosY);
+              if (typeof fx.fxPosZ === "number") setFxPosZ(fx.fxPosZ);
+              if (typeof fx.fxScale === "number") setFxScale(fx.fxScale);
+            }
+            setLoading(false);
+            return;
+          }
+        } catch (e) {
+          console.warn("No se pudo descargar config JSON de storage:", e);
+        }
+
+        // 2. Fallback a la fila de la base de datos si no existía el json
+        try {
+          const { data, error } = await supabase
+            .from("experiences")
+            .select("*")
+            .eq("id", experienceId)
+            .single();
+
+          if (!error && data) {
+            setName(data.name || "");
+            if (data.marker_url) setMarkerUrl(data.marker_url);
+            if (data.target_url) setTargetUrl(data.target_url);
+
+            if (data.asset_url) {
+              setArItems([
+                {
+                  id: "item-loaded-1",
+                  name: data.name || "Elemento Principal",
+                  url: data.asset_url,
+                  type: data.asset_type || "video",
+                  x: data.pos_x || 0,
+                  y: data.pos_y || 0,
+                  z: data.pos_z || 0.05,
+                  scale: data.scale || 1.0,
+                  rx: data.rot_x || 0,
+                  ry: data.rot_y || 0,
+                  rz: data.rot_z || 0,
+                  chromaEnabled: false,
+                  chromaColor: "#00ff00",
+                  chromaSimilarity: 0.35,
+                  chromaSmoothness: 0.1,
+                  gifSpeed: 1.0,
+                },
+              ]);
+            }
+          }
+        } catch (e) {
+          console.error("Error al buscar experiencia en Supabase:", e);
+        }
+      }
+
+      // 3. Fallback a parámetros en la URL si estuvieran presentes
       const itemsParam = params.get("items");
       if (itemsParam) {
         try {
@@ -1109,46 +1256,6 @@ export default function App() {
 
       const markerParam = params.get("marker");
       if (markerParam) setMarkerUrl(decodeURIComponent(markerParam));
-
-      if (experienceId && (!targetParam || !itemsParam)) {
-        try {
-          const { data, error } = await supabase
-            .from("experiences")
-            .select("*")
-            .eq("id", experienceId)
-            .single();
-
-          if (!error && data) {
-            setName(data.name || "");
-            if (!markerParam && data.marker_url) setMarkerUrl(data.marker_url);
-            if (!targetParam && data.target_url) setTargetUrl(data.target_url);
-
-            if (!itemsParam && data.asset_url) {
-              setArItems([
-                {
-                  id: "item-loaded-1",
-                  name: data.name || "Elemento Principal",
-                  url: data.asset_url,
-                  type: data.asset_type || "video",
-                  x: data.pos_x || 0,
-                  y: data.pos_y || 0,
-                  z: data.pos_z || 0.05,
-                  scale: data.scale || 1.0,
-                  rx: data.rot_x || 0,
-                  ry: data.rot_y || 0,
-                  rz: data.rot_z || 0,
-                  chromaEnabled: false,
-                  chromaColor: "#00ff00",
-                  chromaSimilarity: 0.35,
-                  chromaSmoothness: 0.1,
-                },
-              ]);
-            }
-          }
-        } catch (e) {
-          console.error("Error al buscar experiencia en Supabase:", e);
-        }
-      }
 
       setLoading(false);
     };
@@ -1433,33 +1540,49 @@ export default function App() {
         const vMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 0.6), vMat);
         itemGroup.add(vMesh);
       } else if (item.type === "gif") {
-        createGifTexture(
+        const gGeo = new THREE.PlaneGeometry(1, 1);
+        const gMat = new THREE.MeshBasicMaterial({
+          transparent: true,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          alphaTest: 0.01,
+        });
+        const gMesh = new THREE.Mesh(gGeo, gMat);
+        itemGroup.add(gMesh);
+
+        const ctrl = createGifTexture(
           THREE,
           item.url,
           (tex, w, h) => {
             const aspect = (w || 1) / (h || 1);
             const gw = aspect >= 1 ? 1 : aspect;
             const gh = aspect >= 1 ? 1 / aspect : 1;
-            const gMat = new THREE.MeshBasicMaterial({
-              map: tex,
-              transparent: true,
-              side: THREE.DoubleSide,
-            });
-            const gMesh = new THREE.Mesh(new THREE.PlaneGeometry(gw, gh), gMat);
-            itemGroup!.add(gMesh);
+            gMesh.geometry.dispose();
+            gMesh.geometry = new THREE.PlaneGeometry(gw, gh);
+            gMat.map = tex;
+            gMat.needsUpdate = true;
           },
-          item.gifSpeed ?? 1.0
+          item.gifSpeed ?? 1.0,
+          item.chromaEnabled,
+          item.chromaColor,
+          item.chromaSimilarity
         );
+        if (ctrl?.texture) {
+          gMat.map = ctrl.texture;
+          gMat.needsUpdate = true;
+        }
       } else {
         new THREE.TextureLoader().load(item.url, (tex) => {
           tex.colorSpace = THREE.SRGBColorSpace;
-          const aspect = tex.image.width / tex.image.height;
+          const aspect = (tex.image.width || 1) / (tex.image.height || 1);
           const iw = aspect >= 1 ? 1 : aspect;
           const ih = aspect >= 1 ? 1 / aspect : 1;
           const iMat = new THREE.MeshBasicMaterial({
             map: tex,
             transparent: true,
             side: THREE.DoubleSide,
+            depthWrite: false,
+            alphaTest: 0.01,
           });
           const iMesh = new THREE.Mesh(new THREE.PlaneGeometry(iw, ih), iMat);
           itemGroup!.add(iMesh);
@@ -1630,27 +1753,46 @@ export default function App() {
             schema: {
               src: { type: "string" },
               speed: { type: "number", default: 1.0 },
+              chromaEnabled: { type: "boolean", default: false },
+              chromaColor: { type: "string", default: "#00ff00" },
+              chromaSimilarity: { type: "number", default: 0.35 },
             },
             init() {
               const self = this as any;
               const THREE_AR = (window.AFRAME as any).THREE;
+
+              const geo = new THREE_AR.PlaneGeometry(1, 1);
+              const mat = new THREE_AR.MeshBasicMaterial({
+                transparent: true,
+                side: THREE_AR.DoubleSide,
+                depthWrite: false,
+                alphaTest: 0.01,
+              });
+              self.mesh = new THREE_AR.Mesh(geo, mat);
+              self.el.object3D.add(self.mesh);
+
               self.gif = createGifTexture(
                 THREE_AR,
                 self.data.src,
-                (tex, w, h) => {
+                (tex: any, w: number, h: number) => {
                   const aspect = (w || 1) / (h || 1);
                   const width = aspect >= 1 ? 1 : aspect;
                   const height = aspect >= 1 ? 1 / aspect : 1;
-                  const mat = new THREE_AR.MeshBasicMaterial({
-                    map: tex,
-                    transparent: true,
-                    side: THREE_AR.DoubleSide,
-                  });
-                  self.mesh = new THREE_AR.Mesh(new THREE_AR.PlaneGeometry(width, height), mat);
-                  self.el.object3D.add(self.mesh);
+                  self.mesh.geometry.dispose();
+                  self.mesh.geometry = new THREE_AR.PlaneGeometry(width, height);
+                  self.mesh.material.map = tex;
+                  self.mesh.material.needsUpdate = true;
                 },
-                self.data.speed || 1.0
+                self.data.speed || 1.0,
+                self.data.chromaEnabled,
+                self.data.chromaColor,
+                self.data.chromaSimilarity
               );
+
+              if (self.gif?.texture) {
+                self.mesh.material.map = self.gif.texture;
+                self.mesh.material.needsUpdate = true;
+              }
             },
             update(oldData: any) {
               const self = this as any;
@@ -1675,13 +1817,15 @@ export default function App() {
               const loader = new THREE_AR.TextureLoader();
               loader.load(self.data.src, (texture: any) => {
                 texture.colorSpace = THREE_AR.SRGBColorSpace;
-                const aspect = texture.image.width / texture.image.height;
+                const aspect = (texture.image.width || 1) / (texture.image.height || 1);
                 const width = aspect >= 1 ? 1 : aspect;
                 const height = aspect >= 1 ? 1 / aspect : 1;
                 const mat = new THREE_AR.MeshBasicMaterial({
                   map: texture,
                   transparent: true,
                   side: THREE_AR.DoubleSide,
+                  depthWrite: false,
+                  alphaTest: 0.01,
                 });
                 const mesh = new THREE_AR.Mesh(new THREE_AR.PlaneGeometry(width, height), mat);
                 self.el.object3D.add(mesh);
@@ -1770,7 +1914,10 @@ export default function App() {
               `src: ${item.url}; chromaEnabled: ${item.chromaEnabled}; chromaColor: ${item.chromaColor}; chromaSimilarity: ${item.chromaSimilarity}; chromaSmoothness: ${item.chromaSmoothness}`
             );
           } else if (item.type === "gif") {
-            itemEntity.setAttribute("ar-gif", `src: ${item.url}; speed: ${item.gifSpeed ?? 1.0}`);
+            itemEntity.setAttribute(
+              "ar-gif",
+              `src: ${item.url}; speed: ${item.gifSpeed ?? 1.0}; chromaEnabled: ${item.chromaEnabled || false}; chromaColor: ${item.chromaColor || "#00ff00"}; chromaSimilarity: ${item.chromaSimilarity ?? 0.35}`
+            );
           } else {
             itemEntity.setAttribute("ar-image-custom", `src: ${item.url}`);
           }
@@ -1884,31 +2031,39 @@ export default function App() {
 
       if (error) throw error;
 
-      const encodedItems = btoa(unescape(encodeURIComponent(JSON.stringify(uploadedItems))));
-      const queryParts = [
-        "ar=true",
-        `id=${data.id}`,
-        `items=${encodeURIComponent(encodedItems)}`,
-      ];
+      // Guardar configuración completa en JSON en Supabase Storage
+      const configPayload = {
+        id: data.id,
+        name,
+        markerUrl: finalMarkerUrl,
+        targetUrl: finalTargetUrl,
+        items: uploadedItems,
+        effects: {
+          activeEffects,
+          effectColor,
+          effectIntensity,
+          effectSpeed,
+          fxPosX,
+          fxPosY,
+          fxPosZ,
+          fxScale,
+        },
+      };
 
-      if (activeEffects.length > 0) {
-        queryParts.push(`fx=${activeEffects.join(",")}`);
-        queryParts.push(`fxc=${encodeURIComponent(effectColor)}`);
-        queryParts.push(`fxi=${effectIntensity}`);
-        queryParts.push(`fxs=${effectSpeed}`);
-        queryParts.push(`fxp=${fxPosX},${fxPosY},${fxPosZ}`);
-        queryParts.push(`fxsc=${fxScale}`);
-      }
+      const configBlob = new Blob([JSON.stringify(configPayload)], {
+        type: "application/json",
+      });
+      await supabase.storage
+        .from(BUCKET)
+        .upload(`configs/${data.id}.json`, configBlob, {
+          contentType: "application/json",
+          upsert: true,
+        });
 
-      if (finalTargetUrl) {
-        queryParts.push(`target=${encodeURIComponent(finalTargetUrl)}`);
-      }
-      if (finalMarkerUrl) {
-        queryParts.push(`marker=${encodeURIComponent(finalMarkerUrl)}`);
-      }
-
-      const experienceUrl = `${window.location.origin}${window.location.pathname}?${queryParts.join("&")}`;
-      setQr(experienceUrl);
+      // URL ULTRA CORTA (< 70 caracteres) para escaneo instantáneo
+      const shortUrl = `${window.location.origin}${window.location.pathname}?ar=true&id=${data.id}`;
+      setSavedExperienceId(data.id);
+      setQr(shortUrl);
     } catch (err: any) {
       console.error(err);
       alert("Error al guardar: " + (err.message || err.error_description || "Error desconocido"));
@@ -1983,26 +2138,46 @@ export default function App() {
               </div>
             )}
 
-            <button
-              onClick={() => setArStarted(true)}
-              style={{
-                padding: "16px 36px",
-                borderRadius: 30,
-                background: "linear-gradient(135deg, #6366f1, #38bdf8)",
-                border: 0,
-                color: "#fff",
-                fontWeight: 700,
-                fontSize: 17,
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                boxShadow: "0 6px 20px rgba(99,102,241,0.5)",
-              }}
-            >
-              <Camera size={20} />
-              Iniciar Cámara AR
-            </button>
+            {loading || (!targetUrl && experienceId) ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  padding: "16px 28px",
+                  borderRadius: 30,
+                  background: "rgba(30, 41, 59, 0.8)",
+                  border: "1px solid rgba(99, 102, 241, 0.4)",
+                  color: "#cbd5e1",
+                  fontSize: 15,
+                  fontWeight: 600,
+                }}
+              >
+                <RefreshCw size={20} className="animate-spin" color="#38bdf8" />
+                <span>Cargando experiencia mágica...</span>
+              </div>
+            ) : (
+              <button
+                onClick={() => setArStarted(true)}
+                style={{
+                  padding: "16px 36px",
+                  borderRadius: 30,
+                  background: "linear-gradient(135deg, #6366f1, #38bdf8)",
+                  border: 0,
+                  color: "#fff",
+                  fontWeight: 700,
+                  fontSize: 17,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  boxShadow: "0 6px 20px rgba(99,102,241,0.5)",
+                }}
+              >
+                <Camera size={20} />
+                Iniciar Cámara AR
+              </button>
+            )}
           </div>
         ) : (
           <>
@@ -2929,39 +3104,190 @@ export default function App() {
 
             {/* CÓDIGO QR */}
             {qr && (
-              <div style={{ background: "linear-gradient(135deg, rgba(99,102,241,0.15), rgba(56,189,248,0.1))", border: "1px solid rgba(99,102,241,0.4)", borderRadius: 16, padding: 20 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-                  <div style={{ background: "#fff", padding: 10, borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "center" }}>
-                    <QRCodeSVG value={qr} size={130} />
+              <div
+                style={{
+                  background:
+                    "linear-gradient(135deg, rgba(99,102,241,0.15), rgba(56,189,248,0.1))",
+                  border: "1px solid rgba(99,102,241,0.4)",
+                  borderRadius: 16,
+                  padding: 20,
+                  marginTop: 16,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 20,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div
+                    style={{
+                      background: "#fff",
+                      padding: 14,
+                      borderRadius: 16,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      boxShadow: "0 8px 30px rgba(0,0,0,0.35)",
+                    }}
+                  >
+                    <QRCodeSVG
+                      value={
+                        qrSource === "ghpages" && savedExperienceId
+                          ? `https://thomascons-boop.github.io/red-de-museos-ra/?ar=true&id=${savedExperienceId}`
+                          : qr
+                      }
+                      size={200}
+                      level="M"
+                      marginSize={2}
+                    />
                   </div>
 
-                  <div style={{ flex: 1 }}>
-                    <h3 style={{ fontSize: 16, fontWeight: 800, margin: "0 0 6px", color: "#f8fafc" }}>
-                      ¡Experiencia Lista para Celular!
-                    </h3>
-                    <p style={{ margin: "0 0 12px", fontSize: 13, color: "#cbd5e1", lineHeight: 1.4 }}>
-                      Escaneá este código QR con la cámara de tu celular conectado a tu Wi-Fi para ver los videos, gifs y efectos sobre el marcador.
+                  <div style={{ flex: 1, minWidth: 260 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        marginBottom: 6,
+                      }}
+                    >
+                      <Sparkles size={18} color="#38bdf8" />
+                      <h3
+                        style={{
+                          fontSize: 17,
+                          fontWeight: 800,
+                          margin: 0,
+                          color: "#f8fafc",
+                        }}
+                      >
+                        ¡Experiencia Lista para Celular!
+                      </h3>
+                    </div>
+
+                    <p
+                      style={{
+                        margin: "0 0 12px",
+                        fontSize: 13,
+                        color: "#cbd5e1",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      Escaneá este código QR con la cámara de tu celular para abrir la experiencia en realidad aumentada al instante con videos, GIFs y efectos.
                     </p>
+
+                    {/* Selector de dominio para el QR */}
+                    {savedExperienceId && (
+                      <div
+                        style={{
+                          display: "flex",
+                          gap: 6,
+                          marginBottom: 12,
+                          background: "#0f172a",
+                          padding: 4,
+                          borderRadius: 8,
+                          border: "1px solid #1e293b",
+                          width: "fit-content",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setQrSource("current")}
+                          style={{
+                            padding: "4px 10px",
+                            borderRadius: 6,
+                            border: 0,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                            background:
+                              qrSource === "current"
+                                ? "linear-gradient(135deg, #6366f1, #38bdf8)"
+                                : "transparent",
+                            color: qrSource === "current" ? "#fff" : "#94a3b8",
+                          }}
+                        >
+                          🌐 Enlace Actual (Túnel)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQrSource("ghpages")}
+                          style={{
+                            padding: "4px 10px",
+                            borderRadius: 6,
+                            border: 0,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                            background:
+                              qrSource === "ghpages"
+                                ? "linear-gradient(135deg, #6366f1, #38bdf8)"
+                                : "transparent",
+                            color: qrSource === "ghpages" ? "#fff" : "#94a3b8",
+                          }}
+                        >
+                          🚀 GitHub Pages Oficial
+                        </button>
+                      </div>
+                    )}
 
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard.writeText(qr);
+                          const activeUrl =
+                            qrSource === "ghpages" && savedExperienceId
+                              ? `https://thomascons-boop.github.io/red-de-museos-ra/?ar=true&id=${savedExperienceId}`
+                              : qr;
+                          navigator.clipboard.writeText(activeUrl);
                           setCopiedLink(true);
                           setTimeout(() => setCopiedLink(false), 2000);
                         }}
-                        style={{ padding: "8px 14px", borderRadius: 8, background: "#1e293b", border: "1px solid #334155", color: "#fff", fontSize: 12, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 6 }}
+                        style={{
+                          padding: "8px 14px",
+                          borderRadius: 8,
+                          background: "#1e293b",
+                          border: "1px solid #334155",
+                          color: "#fff",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
                       >
-                        {copiedLink ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
+                        {copiedLink ? (
+                          <Check size={14} color="#10b981" />
+                        ) : (
+                          <Copy size={14} />
+                        )}
                         <span>{copiedLink ? "¡Copiado!" : "Copiar Enlace"}</span>
                       </button>
 
                       <a
-                        href={qr}
+                        href={
+                          qrSource === "ghpages" && savedExperienceId
+                            ? `https://thomascons-boop.github.io/red-de-museos-ra/?ar=true&id=${savedExperienceId}`
+                            : qr
+                        }
                         target="_blank"
                         rel="noreferrer"
-                        style={{ padding: "8px 14px", borderRadius: 8, background: "linear-gradient(135deg, #6366f1, #38bdf8)", color: "#fff", fontSize: 12, fontWeight: 600, textDecoration: "none", display: "flex", alignItems: "center", gap: 6 }}
+                        style={{
+                          padding: "8px 14px",
+                          borderRadius: 8,
+                          background:
+                            "linear-gradient(135deg, #6366f1, #38bdf8)",
+                          color: "#fff",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          textDecoration: "none",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
                       >
                         <ExternalLink size={14} />
                         <span>Abrir AR acá</span>
